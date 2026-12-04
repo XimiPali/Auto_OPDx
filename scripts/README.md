@@ -1,5 +1,10 @@
 # Pipeline scripts
 
+These reproduce **study 01** (rebuilding the height labels and re-testing the
+photo → height model). To align new chips, use the `align-plates` command or
+the Python functions in [`src/Auto_OPDx/api`](../src/Auto_OPDx/api/README.md)
+instead.
+
 Numbered in the order they run. Each one reads what the previous one wrote.
 
 | # | Script | Reads | Writes | Time |

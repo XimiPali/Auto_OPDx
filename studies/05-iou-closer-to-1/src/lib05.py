@@ -9,7 +9,8 @@ configurable, so each change can be switched on alone and measured:
   plane, outline clean-up, threshold level, photo colour channel.
 * **alignment** changes alter where the new method cuts its crops: a
   cross-modal consistency check on the detections, and a second, per-cell pass.
-  The previous method is Wayne's stored centroids and is not re-aligned.
+  The previous method is the stored centroids in ``data/metadata/`` and is
+  not re-aligned.
 
 The slow part of every run -- solving the two lattices and the registration for
 each plate -- is cached under ``data/processed/iou05_cache/`` (git-ignored).

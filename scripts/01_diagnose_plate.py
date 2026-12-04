@@ -30,7 +30,8 @@ sys.stdout.reconfigure(line_buffering=True)
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
-# Reference numbers from John's slides, for comparison against what we measure.
+# Reference numbers from the earlier project's results slides, for comparison
+# against what we measure.
 SLIDE_SHAPE = (901, 77)
 SLIDE_SPAN_UM = 2500.0  # 2.5 mm x 2.5 mm scan area
 SLIDE_GRID = 8

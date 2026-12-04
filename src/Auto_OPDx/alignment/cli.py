@@ -19,6 +19,11 @@ Usage
     # resume a partial run, skipping plates already written
     align-plates --images ... --labels ... --out ... --skip-existing
 
+A plate that is clearly not aligned (the photo's pads do not form a full grid,
+or photo and scan disagree by more than ~half a pad) is reported as FAILED with
+the reason and not written; ``--no-check`` writes it anyway. Every plate in the
+dataset passes. See ``dataset.alignment_problem``.
+
 Output layout
 -------------
 ::
@@ -40,7 +45,6 @@ import contextlib
 import csv
 import json
 import os
-import signal
 import sys
 import time
 import traceback
@@ -56,39 +60,20 @@ import numpy as np
 PHOTO_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
 SCAN_EXT = (".opdx",)
 
-# Fraction of the tighter grid pitch used for the photo window. The photo's two
-# pitches differ (~250 px by column, ~182 px by row), so sizing off the smaller
-# one keeps a square window from reaching into the neighbouring cell.
-_WINDOW_FRACTION = 0.95
-
 
 @contextlib.contextmanager
 def _watchdog(seconds: int):
     """Abort the current plate if it takes longer than ``seconds``.
 
-    The OPDx reader can loop forever on a malformed file instead of raising.
-    The size guard in ``load_plate`` catches the common empty/truncated case,
-    but a file damaged in the middle could still stall, and an unattended batch
-    must not hang on one bad input. ``SIGALRM`` is POSIX-only and only works on
-    the main thread; where it is unavailable this degrades to no timeout, which
-    is the current behaviour anyway.
+    An unattended batch must not hang on one bad input; see
+    ``plate.time_limit`` for why the reader can stall.
     """
-    if seconds <= 0 or not hasattr(signal, "SIGALRM"):
-        yield
-        return
+    from Auto_OPDx.alignment.plate import time_limit
 
-    def _fire(_signum, _frame):
-        raise TimeoutError(
-            f"exceeded --timeout of {seconds}s (likely a malformed scan file)"
-        )
-
-    previous = signal.signal(signal.SIGALRM, _fire)
-    signal.alarm(seconds)
-    try:
+    with time_limit(
+        seconds, f"exceeded --timeout of {seconds}s (likely a malformed scan file)"
+    ):
         yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 @dataclass
@@ -146,13 +131,10 @@ def find_pairs(
 
 
 def _photo_window(photo_fit, override: int | None) -> int:
-    """Square photo window in pixels, sized off the tighter grid pitch."""
-    if override:
-        return int(override)
-    pitch = min(photo_fit.pitch)
-    if not np.isfinite(pitch) or pitch <= 0:
-        return 160
-    return max(16, int(round(pitch * _WINDOW_FRACTION)))
+    """Square photo window in pixels; see ``dataset.photo_window_px``."""
+    from Auto_OPDx.alignment.dataset import photo_window_px
+
+    return photo_window_px(photo_fit, override)
 
 
 def _save_plate(path: Path, stem: str, cells, hm, photo, cross, window_px: int,
@@ -233,29 +215,34 @@ def process_plate(
     stem: str, photo_path: Path, scan_path: Path, out: Path, args
 ) -> tuple[PlateResult, list[dict]]:
     """Align one plate and write its outputs."""
-    from Auto_OPDx.alignment.dataset import (
-        build_cells, fit_cross_modal, solve_photo, solve_plate,
-    )
+    from Auto_OPDx.alignment.dataset import align_pair, alignment_problem
 
     t0 = time.time()
     res = PlateResult(stem=stem, ok=False)
     try:
         with _watchdog(args.timeout):
-            hm = solve_plate(scan_path, args.rows, args.cols)
-            photo = solve_photo(photo_path, args.rows, args.cols)
-            cross = fit_cross_modal(hm, photo, args.cols)
+            # The same call Auto_OPDx.api.align_plate makes. --photo-crop
             # sensor: square in camera pixels; scan: square in the scan's um
-            # (0 marks "no pixel window" in the outputs). See --photo-crop.
-            window = (_photo_window(photo.fit, args.photo_window_px)
-                      if args.photo_crop == "sensor" else 0)
-            cells = build_cells(
-                hm, photo, cross, args.rows, args.cols,
-                label_um=args.label_um,
-                height_px=args.height_px,
-                rgb_px=args.photo_px,
-                photo_square_px=window or None,
+            # (window 0 marks "no pixel window" in the outputs).
+            sol = align_pair(
+                photo_path, scan_path, args.rows, args.cols,
                 centre=args.centre,
+                photo_crop=args.photo_crop,
+                photo_px=args.photo_px,
+                height_px=args.height_px,
+                label_um=args.label_um,
+                photo_window_override_px=args.photo_window_px,
             )
+            hm, photo, cross = sol.hm, sol.photo, sol.cross
+            window, cells = sol.window_px, sol.cells
+
+        # A plate that is clearly not aligned is reported as failed rather
+        # than written, so wrong pairs never reach plates/. Same rule as
+        # Auto_OPDx.api.align_plate(check=True).
+        if not args.no_check:
+            problem = alignment_problem(sol)
+            if problem:
+                raise ValueError(problem + " Rerun with --no-check to write it anyway.")
 
         (out / "plates").mkdir(parents=True, exist_ok=True)
         n = _save_plate(
@@ -359,6 +346,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "every cell. 'detected' falls back to the prediction "
                         "where no pad was assigned. Study 03 measured mean pad "
                         "IoU 0.71 vs 0.63 in favour of 'detected'")
+    p.add_argument("--no-check", action="store_true",
+                   help="write plates that fail the alignment check instead of "
+                        "reporting them as failed. The check refuses a photo whose "
+                        "pads do not form a full grid, or a photo and scan that "
+                        "disagree by more than ~half a pad (median); every plate "
+                        "in the dataset passes")
     p.add_argument("--timeout", type=int, default=180,
                    help="give up on a plate after this many seconds "
                         "(default 180; 0 disables). Guards against malformed "
@@ -464,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         "photo_crop_geometry": ("square in sensor pixels" if args.photo_crop == "sensor"
                                 else "square in micrometres (scan frame)"),
         "centre": args.centre,
+        "alignment_check": not args.no_check,
         "plates_ok": len(ok),
         "plates_failed": len(results) - len(ok),
         "cells": len(all_cells),

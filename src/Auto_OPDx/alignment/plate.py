@@ -105,6 +105,40 @@ def _mute_reader_plot():
 _MIN_PLAUSIBLE_BYTES = 1024
 
 
+@contextmanager
+def time_limit(seconds: float | None, message: str):
+    """Raise ``TimeoutError(message)`` if the body runs longer than ``seconds``.
+
+    The OPDx reader can loop forever on a malformed file instead of raising.
+    The size guard in :func:`load_plate` catches the common empty/truncated
+    case, but a file damaged in the middle could still stall, and nobody
+    should have to kill a notebook or a batch over one bad input.
+
+    Uses ``SIGALRM``, which exists only on POSIX and only works on the main
+    thread. Elsewhere (Windows, worker threads) this is a no-op rather than an
+    error, as is ``seconds`` of 0 or None. Whole seconds; fractions round up.
+    """
+    import math
+    import signal
+    import threading
+
+    if (not seconds or seconds <= 0 or not hasattr(signal, "SIGALRM")
+            or threading.current_thread() is not threading.main_thread()):
+        yield
+        return
+
+    def _fire(_signum, _frame):
+        raise TimeoutError(message)
+
+    previous = signal.signal(signal.SIGALRM, _fire)
+    signal.alarm(int(math.ceil(seconds)))
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def load_plate(path: str | Path) -> Plate:
     """Read an ``.OPDx`` file and return a :class:`Plate` in micrometres.
 

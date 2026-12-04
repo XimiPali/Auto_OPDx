@@ -6,13 +6,20 @@ self-contained folder with the same shape:
 ```
 studies/<nn>-<name>/
 ├── README.md        the write-up — every number, every figure, how to reproduce
-├── <name>.ipynb     executed notebook, figures embedded, runnable top to bottom
+├── <name>.ipynb     executed notebook, figures embedded (studies 01–03)
 ├── src/             the study's own scripts (figures, notebook generator, …)
 ├── results/         small CSV tables that ARE the findings (tracked)
 └── figures/         rendered PNGs (tracked)
 ```
 
-Read them in order — the second exists because of what the first found.
+Read them in order; each exists because of what the one before found.
+
+**The project changed direction after study 02.** Studies 01–02 asked whether
+a single photo can predict pad thickness. Their answer (not well enough, and
+the old labels were mostly substrate tilt) moved the work to the alignment
+itself: pairing each pad in the photo with the same pad in the scan, which
+any photo-based method needs as its ground truth. Studies 03–05 measure that
+alignment and are the main results.
 
 | | Study | Question | Answer |
 |---|---|---|---|
@@ -25,15 +32,22 @@ Read them in order — the second exists because of what the first found.
 ## How the pieces fit
 
 ```
-src/Auto_OPDx/alignment/      the library: load → detrend → detect → lattice → register → crop
-tests/test_lattice.py          19 synthetic-grid tests for the lattice solver
-scripts/01–05_*.py             the pipeline, numbered in run order, over all 69 plates
-studies/01-label-alignment/    what the pipeline found, and the figures that show it
+src/Auto_OPDx/alignment/       the library: load → detrend → detect → lattice → register → crop
+src/Auto_OPDx/api/             the same pipeline as two Python functions (align_plate, align_cell)
+tests/                         grid solver, align-plates, photo loading, api, alignment check
+scripts/01–05_*.py             the study 01 pipeline, numbered in run order, over all 69 plates
+studies/01-label-alignment/    were the old height labels right? (no: mostly tilt)
 studies/02-…-audit/            stress-test of that finding, with its own feature builder
+studies/03-alignment-iou/      is the new alignment measurably better? (IoU, both methods)
+studies/04-instrument-checks/  do the open instrument questions affect the alignment?
+studies/05-iou-closer-to-1/    what keeps IoU below 1, plus an independent pairing check
 ```
 
 Pipeline outputs land in `data/processed/` (gitignored caches) and in
-`studies/01-label-alignment/{results,figures}/`.
+`studies/01-label-alignment/{results,figures}/`. Studies 03–05 compute their
+own results from the library into their own `results/` and `figures/`;
+study 05 also caches its slow per-plate solving under
+`data/processed/iou05_cache/`.
 
 ## Reproduce everything
 

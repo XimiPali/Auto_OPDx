@@ -235,6 +235,12 @@ def test_parser_defaults_match_the_documented_ones():
     assert a.photo_crop == "sensor"
 
 
+def test_alignment_check_is_on_by_default():
+    base = ["--images", "i", "--labels", "l", "--out", "o"]
+    assert build_parser().parse_args(base).no_check is False
+    assert build_parser().parse_args(base + ["--no-check"]).no_check is True
+
+
 def test_photo_crop_flag_only_accepts_the_two_geometries():
     base = ["--images", "i", "--labels", "l", "--out", "o"]
     assert build_parser().parse_args(base + ["--photo-crop", "scan"]).photo_crop == "scan"

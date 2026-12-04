@@ -66,14 +66,53 @@ def load_rgb(path: str | Path) -> np.ndarray:
     img = raw.astype(np.float32)
     if img.ndim == 3 and img.shape[2] == 4:
         img = img[..., :3]
-    top = float(np.percentile(img, 99.9))
-    low = float(min(img.min(), 0.0))
-    if not np.isfinite(top) or top <= low:
-        raise ValueError(f"image has no usable dynamic range: {path}")
-    img8 = np.clip((img - low) / (top - low) * 255.0, 0, 255).astype(np.uint8)
+    img8 = _stretch_to_uint8(img, path)
     if img8.ndim == 2:
         return cv2.cvtColor(img8, cv2.COLOR_GRAY2RGB)
     return cv2.cvtColor(img8, cv2.COLOR_BGR2RGB)
+
+
+def _stretch_to_uint8(img: np.ndarray, source) -> np.ndarray:
+    """Scale a 16-bit or float image to 8 bits by its own 99.9th percentile."""
+    top = float(np.percentile(img, 99.9))
+    low = float(min(img.min(), 0.0))
+    if not np.isfinite(top) or top <= low:
+        raise ValueError(f"image has no usable dynamic range: {source}")
+    return np.clip((img - low) / (top - low) * 255.0, 0, 255).astype(np.uint8)
+
+
+def to_rgb8(img: np.ndarray) -> np.ndarray:
+    """Convert an image already in memory to the RGB uint8 array used here.
+
+    For callers that hold the photo as an array rather than a file, e.g. an
+    all-in-focus composite built in Python. The array is taken to be **RGB**,
+    as matplotlib, Pillow, imageio and scikit-image return it (OpenCV's
+    ``cv2.imread`` returns BGR, so reverse the channels first). Detection works
+    on the mean of the channels, so the channel order only changes the colours
+    of the returned crops, never where the pads are found.
+
+    uint8 arrays are used unchanged. 16-bit and floating-point arrays are scaled
+    by their own 99.9th percentile, exactly as :func:`load_rgb` scales such
+    files. Greyscale becomes three channels; an alpha channel is dropped.
+    """
+    arr = np.asarray(img)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[..., 0]
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[..., :3]
+    if not (arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] == 3)):
+        raise ValueError(
+            f"expected an image of shape (H, W), (H, W, 3) or (H, W, 4), got {arr.shape}"
+        )
+    if arr.dtype == bool or not (
+        np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)
+    ):
+        raise ValueError(f"unsupported image dtype: {arr.dtype}")
+    if arr.dtype != np.uint8:
+        arr = _stretch_to_uint8(arr.astype(np.float32), "image array")
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    return np.ascontiguousarray(arr)
 
 
 def dark_feature_response(

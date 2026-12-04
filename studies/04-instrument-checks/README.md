@@ -1,7 +1,8 @@
-# Instrument checks: the three open issues from the midterm
+# Instrument checks: the three open issues from the midterm review
 
-The midterm listed three issues. This study works through each as far as the
-data allow. Numbers are measured on the 69 plates in `data/` and reproducible
+Three open issues about the instruments and the input images came up while
+preparing the project's midterm review. This study works through each as far
+as the data allow. Numbers are measured on the 69 plates in `data/` and reproducible
 with the scripts at the end.
 
 | Issue | What the data say | Status |
@@ -158,8 +159,8 @@ Eight new tests (`tests/test_rgb.py`) cover the loader, the unchanged
 reference path and detection at two resolutions.
 
 **Still open:** a real all-in-focus image may differ from an enlarged photo in
-contrast and texture, not just size. The first composite from Wayne's setup is
-the test that matters.
+contrast and texture, not just size. The first composite from the new imaging
+setup is the test that matters.
 
 ## Files
 

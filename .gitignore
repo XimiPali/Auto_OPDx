@@ -240,3 +240,6 @@ aligned/
 
 # Office lock files (left behind while a deck is open in PowerPoint)
 ~$*
+
+# Claude Code session folders
+.claude/

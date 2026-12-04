@@ -1,214 +1,203 @@
 # Auto_OPDx
 
-Tools for measuring polymer sample thickness from profilometer scans and photos.
+Tools for measuring the thickness of polymer pads on a chip, from profilometer
+scans (`.OPDx`) and microscope photos.
 
 This repository has two parts:
 
-1. **The original tool** by [cjeong1021](https://github.com/cjeong1021/Auto_OPDx)
-   — a GUI that reads `.OPDx` profilometer scans and fluorescence images and
-   exports per-sample measurements. Documented in [§ Original tool](#original-tool)
-   below, unchanged.
-2. **This fork's work** (Qazim Pali, CCNY DSE capstone, fall 2026) — rebuilding
-   the training labels for the *"predict height from a photo"* project, and what
-   that revealed. Documented right here.
+1. **The original tool** by [cjeong1021](https://github.com/cjeong1021/Auto_OPDx):
+   a GUI that reads `.OPDx` scans and fluorescence images and exports per-pad
+   measurements. Documented in [Original tool](#original-tool) below, unchanged.
+2. **This fork's work** (Qazim Pali, CCNY Data Science & Engineering capstone,
+   fall 2026): **automatic alignment of microscope photos with profilometer
+   scans**, so that each pad in the photo is paired with the same pad in the
+   scan. Documented here.
 
 ---
 
-## The problem this fork works on
+## The problem
 
-A materials lab prints **64 polymer samples in an 8×8 grid** on a silicon chip.
-Each sample uses a different chemical formulation, and the lab needs to know how
-**thick** each one came out.
+A materials lab prints **64 polymer pads in an 8×8 grid** on a silicon chip,
+each pad a different chemical formulation, and needs to know how thick every
+pad came out. Today that is measured with a **stylus profilometer**, a needle
+dragged across the chip. It is accurate to a micrometre, but it takes 30–40
+minutes per chip in a clean room, and the needle can damage the pads.
 
-Today that is measured with a **stylus profilometer** — a needle dragged across
-the surface. It is accurate to a micron, but takes 20–30 minutes per chip and
-**scratches the polymer off**, which matters because the samples have to survive
-for a later experiment.
-
-The idea: photograph the chip instead, and train a model to predict thickness
-from the photo. To train it you need pairs of *(photo, true height)* — the true
-heights come from the profilometer. Building those labels correctly is what this
-fork does.
+The long-term goal is to measure thickness with the microscope instead. Building
+and checking any such method needs **pairs**: a photo crop of each pad together
+with the height-map crop of *the same pad*. The two instruments do not line up
+on their own. They differ in scale, rotation and resolution, and the
+profilometer records a line only every ~30 µm across the chip. So the pairs
+have to be matched, and that matching is what this fork builds.
 
 ```
-1. build labels     profilometer scan  →  height of each of the 64 cells     ← THIS FORK
-2. train a model    photo              →  height                              (previous work)
-3. deploy           photo replaces the needle                                 (the goal)
+photo of the chip  ──┐
+                     ├──►  align  ──►  64 matched pairs: photo crop + height crop + height (µm)
+.OPDx height scan  ──┘
 ```
 
-## What we found — the short version
+**Words used here.** A *chip* is one silicon sample carrying 64 printed
+*pads*; the code and file names call a chip a *plate*. A *cell* is one of the
+64 grid positions, and each holds one pad. *Registration* is the map that
+takes a position in the photo (pixels) to the same position in the scan
+(micrometres, µm).
 
-**The previous labels were mostly measuring where a cell sat on the chip, not
-how thick it was.**
+## What it does
 
-The silicon chip sits slightly tilted in the profilometer. That tilt spans about
-21 µm across a chip — **71% of the entire recorded height range** — and it had
-never been subtracted from the labels. So a cell's "height" label correlated
-with its **row number at r = +0.98**.
+For each chip, the tool:
 
-Consequence: on those labels, knowing only a cell's row and column predicts the
-label with **R² = 0.95**. The previously reported model scored 0.83. A lookup
-table beat the model, so that result was never evidence the photo predicts
-thickness.
+1. **reads the scan in micrometres and removes the substrate tilt** with a
+   fitted plane (the tilt was ~71% of the raw height range);
+2. **finds the pads in both images**: dark pads on a bright substrate in the
+   photo, after flattening the uneven lighting, and raised pads in the scan;
+3. **fits one 8×8 grid to all 64 pads at once** in each image, so dust is not
+   mistaken for a pad and a faint pad is not missed;
+4. **registers the photo to the scan** with an affine map fitted on the 64
+   matched grid positions (median error 8 µm, about 3% of the pad spacing);
+5. **cuts each pair centred on the detected pad**, and reads the pad's height
+   from the raw scan samples.
 
-We rebuilt the labels (tilt removed, crops in real micrometres, both images
-registered with a single grid fit), re-ran the model, and then stress-tested the
-outcome:
+It comes in two forms, which run the same code:
 
-| | old labels | rebuilt labels |
+| | use it when | what you get |
 |---|---|---|
-| R² from position alone (no photo) | 0.95 | 0.41 |
-| photo model, ranking cells (Spearman ρ) | 0.93 | 0.42 → **0.20** once position is controlled |
-| photo model, absolute height (R², 8 control cells) | 0.68 | **−0.05** |
+| `align-plates` | you have folders of photos and scans | one `.npz` per chip, a QC image, `summary.csv`, `cells.csv` |
+| [`Auto_OPDx.api`](src/Auto_OPDx/api/README.md) | you want the arrays in Python | `align_plate(photo, scan)` and `align_cell(photo, scan, row, col)` |
 
-So: the photo carries a **weak but real** thickness signal (ρ ≈ 0.20, and it is
-structural — brightness alone finds nothing). It is **not enough for absolute
-heights**. The real cell-to-cell variation is only ~1 µm, below what a single
-flat-lit photo resolves. The "8 control points" the previous work needed were
-not overhead to remove — they were propping up a task that was largely position
-inference.
+Both forms refuse a result that is clearly not aligned, for example a
+close-up photo that shows only part of the grid, rather than returning wrong
+pairs. The limits come from all 69 chips in the dataset, which all pass; see
+the [api README](src/Auto_OPDx/api/README.md#checks-and-limits).
 
-**What this means for the project:** stop improving features on a single photo;
-give the camera a depth cue. Candidates, cheapest first: a deliberate focus
-z-stack on the motorised stage already being built; one angled LED for shadow
-length; known-height reference patches on the chip. Full reasoning in the
-studies.
+## Results
+
+The *previous crops* are the ones the project used before this work: each pad
+was found on its own, one rotation was applied to the whole chip, and the
+crops were cut out in pixels. The comparison below uses the 45 chips (2,855
+pads) that the previous crops cover. Both methods are scored the same way; the
+only difference is where each one puts its crops.
+
+| | previous crops | this tool |
+|---|---|---|
+| mean IoU of the pad outlines (study 03) | 0.669 | **0.709** |
+| mean IoU, improved measurement (study 05) | 0.728 | **0.767** |
+| pads the crop missed entirely | 59 | **0** |
+| chips where the tool scores higher | — | **38 of 45** |
+| photo-to-scan pairing error, median (independent check) | 8.3 µm | **5.7 µm** |
+| pairs more than 20 µm apart | 15.3% | **1.6%** |
+| chips covered | 53 scans / 60 photos | **69 / 69** |
+
+- **IoU** (intersection over union) works like this: trace the pad in the photo
+  crop and in the height crop, lay one tracing on the other, and divide the
+  overlap by the total area covered. 1 means a perfect match.
+- **Why it isn't 1:** the two instruments draw a pad differently. The
+  profilometer's lines are ~30 µm apart across a ~53 µm pad, and each
+  instrument's estimate of a pad's size is noisy. Study 05 rebuilds the scan
+  pad from its lines and accounts for the rest.
+- **The independent check** does not use the outlines at all. It predicts each
+  pad's position in the scan from the *other* pads and measures the miss. A
+  per-pad "second pass" raised mean IoU to 0.816 but made this check worse
+  (5.7 → 6.3 µm), so it is not used.
+- **How high it can go:** about 0.79 with a labelled per-chip size
+  calibration, and about 0.85 with scans at 10–15 µm line spacing. About 0.9
+  is the ceiling with today's photos; going further needs sharper
+  (10×, all-in-focus) photos.
+
+An earlier finding (studies 01–02): the previous per-pad *height labels* were
+mostly substrate tilt. A cell's label correlated with its row at r = +0.98, and
+the row and column alone predicted it with R² 0.95. The heights this tool
+reports have the tilt removed.
+
+## Quick start
+
+It needs Python **3.12**; 3.14 has no wheels for numpy, OpenCV or PyQt5.
+
+```bash
+uv venv --python 3.12
+uv pip install -e .
+uv pip install pytest            # for the tests
+
+# The scans and photos are not in this repository; they come from the CUNY
+# Advanced Science Research Center (ASRC). The code expects them here:
+#   data/opdx/*.OPDx    data/rgb/img/*.{jpg,bmp}    data/metadata/*.json
+```
+
+**A folder of chips:**
+
+```bash
+align-plates --images data/rgb/img --labels data/opdx --out aligned/
+```
+
+**One chip, from Python:**
+
+```python
+from Auto_OPDx.api import align_plate
+
+plate = align_plate("data/rgb/img/9-24-2025_P6.jpg", "data/opdx/9-24-2025_P6.OPDx")
+plate                      # AlignedPlate('9-24-2025_P6', 64/64 cells, registration 7.9 um)
+plate.heights_um           # 8×8 pad heights, µm
+plate.cell(3, 7).photo     # 96×96 RGB photo crop
+plate.cell(3, 7).height    # 32×32 height crop, µm
+```
+
+**Tests:** `uv run python -m pytest tests -q`. The tests that need a real chip
+skip themselves when `data/` is absent.
 
 ## Where to find what
 
 ```
 Auto_OPDx/
-│
-├── src/Auto_OPDx/alignment/        THE LIBRARY — the reusable engine
-│   ├── plate.py                      load .OPDx → µm · fit substrate plane · detrend · resample
-│   ├── lattice.py                    detect the 64 features · fit ONE 8×8 grid model to all of them
-│   ├── rgb.py                        find the same 64 features in the photo
-│   └── dataset.py                    register photo ↔ scan · cut per-cell crops · compute labels
-│
-├── tests/test_lattice.py           19 tests of the grid solver against synthetic grids with known truth
-│
-├── scripts/                        THE PIPELINE — numbered, run in order   → scripts/README.md
-│   ├── 01_diagnose_plate.py          one plate: geometry, tilt, feature count, figure
-│   ├── 02_validate_alignment.py      all 69 plates: previous centroids vs ours
-│   ├── 03_build_dataset.py           per-cell features + labels → data/processed/
-│   ├── 04_dinov2_features.py         DINOv2 embeddings of the crops
-│   └── 05_evaluate_labels.py         leave-one-plate-out, sweep over control-point count K
-│
-├── studies/                        THE FINDINGS — two write-ups, same shape   → studies/README.md
-│   ├── 01-label-alignment/           "Were the labels built right?"        → no; here's the fix
-│   └── 02-thickness-signal-audit/    "Is that negative result an artifact?" → no; here's why
-│         each has: README.md (every number) · a runnable notebook · src/ · results/ · figures/
-│
-├── data/                           NOT IN GIT — 69 .OPDx scans, 69 photos, metadata, caches
-│
-└── src/Auto_OPDx/*.py, main.py …   the original tool, unchanged (see below)
+├── README.md                 this page
+├── src/Auto_OPDx/
+│   ├── api/                  Python functions align_plate, align_cell          → api/README.md
+│   ├── alignment/            the library behind both forms
+│   │   ├── plate.py            load .OPDx → µm · fit the substrate plane · detrend
+│   │   ├── rgb.py              find the pads in the photo
+│   │   ├── lattice.py          fit ONE 8×8 grid to all detected pads
+│   │   ├── dataset.py          register photo ↔ scan · cut crops · read heights · alignment check
+│   │   └── cli.py              the align-plates command
+│   └── other .py files       the original tool, unchanged
+├── tests/                    test_lattice.py   the grid solver, on synthetic grids
+│                             test_cli.py       align-plates: file pairing, options, failures
+│                             test_rgb.py       photo loading at any size and bit depth
+│                             test_api.py       the Python functions, on a real chip
+│                             test_dataset.py   the alignment check and very thin chips
+├── studies/                  five write-ups (01–05), each with README, results/, figures/  → studies/README.md
+├── scripts/                  reproduces study 01, numbered in run order          → scripts/README.md
+├── main.py, entry.py, *.ipynb, requirements.txt, uv.lock    the original tool
+└── data/, aligned/           not in this repository: scans, photos, tool output
 ```
 
-**If you only read one thing:** `studies/01-label-alignment/README.md`, then
-look at `studies/01-label-alignment/figures/summary.png`.
+**Reading order for a newcomer:** this page, then
+[studies/README.md](studies/README.md), then study 03 (the main result) and
+study 05 (how far it can go). To use the tool, read
+[src/Auto_OPDx/api/README.md](src/Auto_OPDx/api/README.md).
 
-**If you want the figures interactively:** open either study's `.ipynb` in
-VS Code or Jupyter and pick the `.venv` kernel (Python 3.12). Outputs are
-already embedded, so they read without running.
+## Studies
 
-┌─────────────────┬─────────────────────────────────────────┬──────────────────────────────────────────────────────┐
-│                 │                 Before                  │                         Mine                         │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Finding each    │ one centroid per pad, independently     │ one 8×8 grid fitted to all 64 pads at once           │
-│ pad             │                                         │                                                      │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Rotating to     │ rotated the height-map array as pixels  │ converted both images to micrometres first, then     │
-│ match           │                                         │ matched them                                         │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Crop shape      │ square in pixels                        │ square in micrometres                                │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Height-map      │ stretched to look square, 534 different │ one fixed size, nothing invented                     │
-│ crops           │  sizes                                  │                                                      │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Plates covered  │ 53 scans / 60 photos                    │ 69 / 69                                              │
-├─────────────────┼─────────────────────────────────────────┼──────────────────────────────────────────────────────┤
-│ Alignment error │ never measured                          │ 8 µm, about 3% of a cell                             │
-└─────────────────┴─────────────────────────────────────────┴──────────────────────────────────────────────────────┘
-
-## What we built, in more detail
-
-**The grid fit.** A single feature is only 2–3 samples wide on the scan's coarse
-axis, so its centroid cannot be located better than ~±15 µm. But the grid is
-written by a DMD onto a piezostage — its pitch is deterministic. So instead of
-64 independent centroids, we fit *one* 10-parameter model (translation, per-axis
-scale, rotation/shear, the two quadrant gaps) to all 64 features at once, in
-both the scan and the photo. Because both grids are indexed by `(row, col)`,
-registering them needs no image matching: it is an affine fit on 64 known
-correspondences. Median cross-modal error: **8 µm, 3% of a cell**.
-
-**Detrending.** Fit a plane to the substrate (the lowest 45% of samples, so the
-raised features don't pull it up) and subtract it. A plane is the right order —
-a quadratic makes the position leakage *worse*, a cubic produces impossible
-negative thicknesses.
-
-**Physical units throughout.** The scan samples every 2.9 µm on one axis and
-30 µm on the other (10.6× anisotropic); the photo's pixels are 1.09 × 1.44 µm
-(aspect 1.32). Rotating or cropping in pixel space distorts both. Everything is
-converted to micrometres first.
-
-**Bugs found and fixed along the way** (each caught by inspecting a failing
-plate, each now a regression test): wrong detector polarity on the photo;
-illumination bias in thresholding; dust being forced into grid slots; and a
-"phantom row" the model hid inside the quadrant gap — invisible to RMSE, visible
-only in the crop montage, present on 20 of 69 plates. Details in
-`studies/01-label-alignment/README.md § 4`.
-
-## Set up and reproduce
-
-Needs Python **3.12** — 3.14 has no wheels for numpy / OpenCV / PyQt5.
-
-```bash
-uv venv --python 3.12
-uv pip install -e .
-uv pip install pytest torch torchvision      # tests + DINOv2
-
-# put the data in place (not in git):
-#   data/opdx/*.OPDx        data/rgb/img/*.{jpg,bmp}        data/metadata/*.json
-
-export MPLBACKEND=Agg
-uv run python -m pytest tests -q
-uv run python scripts/01_diagnose_plate.py
-uv run python scripts/02_validate_alignment.py
-uv run python scripts/03_build_dataset.py --save-crops
-uv run python scripts/04_dinov2_features.py --model dinov2_vitb14 --out data/processed/dinov2_b.npz
-uv run python scripts/05_evaluate_labels.py --dinov2 data/processed/dinov2_b.npz --alpha -1
-```
-
-The studies' own scripts are listed in `studies/README.md`.
-
-Known quirk: `OPDx_read` calls `plt.imshow` on every load, which aborts headless
-runs on macOS. `alignment/plate.py` suppresses it without touching the global
-matplotlib backend. Also, NumPy 2 on Apple Accelerate raises spurious
-`matmul` warnings — verified harmless, filtered narrowly in `05_evaluate_labels.py`.
+| | Study | Question | Answer |
+|---|---|---|---|
+| 01 | [Label alignment](studies/01-label-alignment/README.md) | Were the old height labels built correctly? | No: 71% of each label was substrate tilt. Rebuilt for all 69 chips. |
+| 02 | [Thickness-signal audit](studies/02-thickness-signal-audit/README.md) | Is the weak photo → height result an artifact? | No. About half of the model's skill came from reading where a pad sits on the chip; ρ ≈ 0.20 of real signal remains. |
+| 03 | [Alignment IoU](studies/03-alignment-iou/README.md) | Is the new alignment measurably better? | Yes: mean IoU 0.669 → 0.709, missed pads 59 → 0, better on 38 of 45 chips. |
+| 04 | [Instrument checks](studies/04-instrument-checks/README.md) | Do the open instrument questions affect the alignment? | The ~4:3 scale disagreement between photo and scan does not affect alignment or IoU, only absolute sizes. Detection works on larger and 16-bit images. |
+| 05 | [IoU closer to 1](studies/05-iou-closer-to-1/README.md) | What keeps IoU below 1, and what can honestly be fixed? | Rebuilding each scan pad from its lines: 0.767 vs 0.728. Independent pairing error 5.7 vs 8.3 µm. |
 
 ## Status
 
-- ✅ Labels rebuilt for all 69 plates; pipeline validated (reproduces the
-  previous model's result on the *old* labels, so the comparison is sound)
-- ✅ Negative result stress-tested and confirmed (study 02)
-- ⬜ Present findings; decide between depth-from-focus, oblique
-  illumination, and reference patches
-- ⬜ Try a per-formulation target (between-chip variation is 2.3× the
-  within-chip variation we've been chasing)
-
-Any future evaluation on this data **must include the position control** from
-study 02 — otherwise a model that has only learned the illumination gradient
-looks identical to one that has learned thickness.
-
-┌──────────────────────────────────────────┬────────────┬────────────────┐
-│                                          │ old labels │ rebuilt labels │
-├──────────────────────────────────────────┼────────────┼────────────────┤
-│ Model accuracy, R², with 8 control cells │ 0.68       │ −0.05          │
-├──────────────────────────────────────────┼────────────┼────────────────┤
-│ Ranking cells by height, Spearman ρ      │ 0.93       │ 0.42           │
-├──────────────────────────────────────────┼────────────┼────────────────┤
-│ Row/column position alone, no photo      │ 0.95       │ 0.41           │
-└──────────────────────────────────────────┴────────────┴────────────────┘
+- ✅ `align-plates`: 69/69 chips, 4,416 pads, about 3–4 s per chip
+- ✅ Python functions (`Auto_OPDx.api`), with tests
+- ✅ Alignment measured (studies 03 and 05) and checked independently
+- ✅ Fixed: **6-18-2025_P3**, an unusually thin chip (pads ~2–3.5 µm). The
+  scan detector's fixed 2 µm minimum missed its faintest rows, so the grid
+  placed an extra row in the empty gap between the grid's two halves, and the
+  pairs above it were a row off (median error 42 µm). For a chip this thin,
+  the minimum now comes from the chip's own measurement noise, and P3 aligns
+  at 7 µm. It is not one of the 45 chips in the IoU studies, and none of those
+  45 changes.
+- ⬜ Test on the first all-in-focus images from the new imaging setup
+- ⬜ Close-up photos that show only part of the grid (not supported yet)
+- ⬜ Scans at 10–15 µm line spacing, to measure the real gain
 
 ---
 
@@ -284,41 +273,3 @@ jupyter lab
 ```
 This will open a web browser where you can open `profilometryheights_notebook.ipynb`. Ensure all OPDx files are in the same directory and complete the initial prompt asking for the file name and grid rows/cols.
 
-
-
-
-
-
-
-
-
-What could work instead
-
-The problem is the photo, not the model. A straight-down, evenly lit picture of a semi-transparent 5–20 micron film has almost nothing in it that changes with height. Three ways to put height into the image research using AI and diagnosing myself:
-
-1. Side lighting. One LED at a low angle. Taller pads throw longer shadows. A 10-micron pad at 20° gives a 25-pixel shadow. No learning needed. 
-2. Focus stack. Move the chip up in small steps, photograph at each. Each pad snaps into focus at its own height. Jason's motorised stage does exactly this — no new hardware.
-3. Reference patches — your idea. Known-height pads in the corners let the scale be read off the photo, no needle. Now the main path — but pair it with 1 or 2, because 0.20 on its own is R² of about 0.04.
-
-And one cheap reframing: predict per formulation across plates, not per cell within one. That signal is twice as large, and "did formulation X hit spec" is closer to what the lab actually asks.
-
-What I need from you
-
-- Is any of the removed tilt real deposition variation along the chamber? 
-- Which of the three to try first, and is Jason's stage usable this semester?
-- How you'd want the "position beats the model" result phrased before it reaches John 
-
-
-┌───────────────────────────────┬────────────────────┬───────────────────┐
-│            Metric             │        His         │       Mine        │
-├───────────────────────────────┼────────────────────┼───────────────────┤
-│ Grid-fit residual, height map │ 3.11% of a cell    │ 2.75%             │
-├───────────────────────────────┼────────────────────┼───────────────────┤
-│ Grid-fit residual, photo      │ 1.57%              │ 1.12%             │
-├───────────────────────────────┼────────────────────┼───────────────────┤
-│ Plates covered                │ 53 scan / 60 photo │ 69 / 69           │
-├───────────────────────────────┼────────────────────┼───────────────────┤
-│ Cells found                   │ whole rows empty   │ 64/64 every plate │
-├───────────────────────────────┼────────────────────┼───────────────────┤
-│ Photo↔scan registration       │ never measured     │ 8.15 µm           │
-└───────────────────────────────┴────────────────────┴───────────────────┘

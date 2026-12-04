@@ -39,12 +39,23 @@ from Auto_OPDx.alignment.lattice import (
     solve_lattice,
 )
 from Auto_OPDx.alignment.plate import Plate, detrend, load_plate
-from Auto_OPDx.alignment.rgb import detect_rgb_features, load_rgb
+from Auto_OPDx.alignment.rgb import detect_rgb_features, load_rgb, to_rgb8
 
 # Fraction of the 99th-percentile residual used as the feature threshold, with
 # a floor so near-flat plates do not detect noise.
 _FEATURE_FRAC = 0.30
 _FEATURE_FLOOR_UM = 2.0
+
+# A fixed 2 um floor is too high for an unusually thin plate. On 6-18-2025_P3
+# (pads only ~2-3.5 um tall) the floor overrode every threshold in the search,
+# the faintest rows (peaking at ~1.95 um) went undetected, no setting found a
+# full grid, and the fallback fit 48 pads into 8 rows with a phantom row in the
+# quadrant gap: every pair above it was a row off (median photo-to-scan error
+# 42 um). For such a plate the search is repeated with a floor set from the
+# plate's own substrate noise instead: this many robust standard deviations,
+# and never below an absolute minimum far under any real pad.
+_NOISE_FLOOR_SIGMAS = 5.0
+_NOISE_FLOOR_MIN_UM = 0.1
 
 
 @dataclass
@@ -145,21 +156,14 @@ def solve_plate(path: str | Path, rows: int = 8, cols: int = 8) -> PlateSolution
     resid, tilt = detrend(plate)
     p99 = float(np.percentile(resid, 99.0))
 
-    best: tuple[float, LatticeFit, np.ndarray, float] | None = None
-    for frac, min_area in _HM_SEARCH:
-        thr = max(_FEATURE_FLOOR_UM, p99 * frac)
-        centres, _ = detect_features(
-            resid, plate.x, plate.y, threshold=thr, min_area_px=min_area
-        )
-        if len(centres) < rows * cols:
-            continue
-        try:
-            fit = solve_lattice(centres, rows, cols)
-        except (ValueError, np.linalg.LinAlgError):
-            continue
-        s = _score(fit, centres)
-        if best is None or s < best[0]:
-            best = (s, fit, centres, thr)
+    best = _search_plate(plate, resid, p99, _FEATURE_FLOOR_UM, rows, cols)
+
+    if best is None and _floor_set_every_threshold(p99):
+        # A plate thinner than the fixed floor assumes: retry with a floor
+        # from its own noise. Only reached when the fixed floor overrode every
+        # setting AND none found a full grid, so no other plate changes
+        # (on the 69-plate dataset: 6-18-2025_P3 and 10-22-2025_P4).
+        best = _search_plate(plate, resid, p99, _noise_floor_um(resid), rows, cols)
 
     if best is None:
         # Nothing reached a full grid; fall back to the nominal settings so the
@@ -175,11 +179,60 @@ def solve_plate(path: str | Path, rows: int = 8, cols: int = 8) -> PlateSolution
     return PlateSolution(plate, resid, tilt, fit, centres, thr)
 
 
-def solve_photo(path: str | Path, rows: int = 8, cols: int = 8) -> PhotoSolution:
-    """Load a photo, flatten illumination, and fit the lattice via search."""
+def _search_plate(
+    plate: Plate, resid: np.ndarray, p99: float, floor_um: float, rows: int, cols: int
+) -> tuple[float, LatticeFit, np.ndarray, float] | None:
+    """Best lattice over the threshold/area search, or None if no setting
+    detected a full grid's worth of features."""
+    best: tuple[float, LatticeFit, np.ndarray, float] | None = None
+    for frac, min_area in _HM_SEARCH:
+        thr = max(floor_um, p99 * frac)
+        centres, _ = detect_features(
+            resid, plate.x, plate.y, threshold=thr, min_area_px=min_area
+        )
+        if len(centres) < rows * cols:
+            continue
+        try:
+            fit = solve_lattice(centres, rows, cols)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        s = _score(fit, centres)
+        if best is None or s < best[0]:
+            best = (s, fit, centres, thr)
+    return best
+
+
+def _floor_set_every_threshold(p99: float) -> bool:
+    """True if the fixed floor, not the plate's height, set every threshold."""
+    return p99 * max(frac for frac, _ in _HM_SEARCH) <= _FEATURE_FLOOR_UM
+
+
+def _noise_floor_um(resid: np.ndarray) -> float:
+    """Detection floor from the substrate's own noise.
+
+    Pads only ever stand *above* the substrate, so the lower tail of the
+    detrended scan is pure substrate noise. For Gaussian noise the distance
+    from the median down to the 15.87th percentile is one standard deviation;
+    pads (a few percent of the samples, all in the upper tail) barely move it.
+    A spread estimated over all samples would be inflated by pad edges and
+    debris instead.
+    """
+    vals = resid[np.isfinite(resid)]
+    sigma = float(np.median(vals) - np.percentile(vals, 15.87))
+    return max(_NOISE_FLOOR_SIGMAS * sigma, _NOISE_FLOOR_MIN_UM)
+
+
+def solve_photo(
+    path: str | Path | np.ndarray, rows: int = 8, cols: int = 8
+) -> PhotoSolution:
+    """Load a photo, flatten illumination, and fit the lattice via search.
+
+    ``path`` may also be an image array already in memory; see
+    :func:`Auto_OPDx.alignment.rgb.to_rgb8` for what it accepts.
+    """
     from Auto_OPDx.alignment.rgb import dark_feature_response, detect_at
 
-    img = load_rgb(path)
+    img = to_rgb8(path) if isinstance(path, np.ndarray) else load_rgb(path)
     dark, _ = dark_feature_response(img)
 
     best: tuple[float, LatticeFit, np.ndarray] | None = None
@@ -479,3 +532,123 @@ def build_cells(
                 overhang=float(max(hover, rover)),
             ))
     return cells
+
+
+# Fraction of the tighter grid pitch used for the photo window. The photo's two
+# pitches differ (~250 px by column, ~182 px by row), so sizing off the smaller
+# one keeps a square window from reaching into the neighbouring cell.
+_WINDOW_FRACTION = 0.95
+
+
+def photo_window_px(photo_fit: LatticeFit, override: int | None = None) -> int:
+    """Square photo window in pixels, sized off the tighter grid pitch."""
+    if override:
+        return int(override)
+    pitch = min(photo_fit.pitch)
+    if not np.isfinite(pitch) or pitch <= 0:
+        return 160
+    return max(16, int(round(pitch * _WINDOW_FRACTION)))
+
+
+# Limits for alignment_problem(), both as a fraction of the pad spacing. Set
+# from all 69 chips in the dataset and from deliberately broken photos:
+#
+# * RMS distance of the photo's detected pads from its fitted grid. The 69
+#   chips: 0.010-0.035. Close-ups of part of the grid and half-plate photos:
+#   0.41-0.82.
+# * Median distance between each pad's photo position, mapped into the scan,
+#   and its scan position. The 69 chips: 0.017-0.067. A photo rotated 90
+#   degrees: 0.11; a photo with one row of pads cut off: 0.15; close-ups:
+#   0.32 and up; 6-18-2025_P3 before the thin-plate fix in solve_plate: 0.159.
+#   0.10 of the spacing is ~27 um, about half a pad's width.
+MAX_PHOTO_GRID_ERROR = 0.10
+MAX_PAIRING_ERROR = 0.10
+
+
+@dataclass
+class PairSolution:
+    """One photo + scan pair, solved: both lattices, the registration, the cells."""
+
+    hm: PlateSolution
+    photo: PhotoSolution
+    cross: CrossModal
+    window_px: int          # photo window in source pixels; 0 = square in um
+    cells: list[Cell]
+
+
+def align_pair(
+    photo: str | Path | np.ndarray,
+    scan: str | Path,
+    rows: int = 8,
+    cols: int = 8,
+    *,
+    centre: str = "detected",
+    photo_crop: str = "sensor",
+    photo_px: int = 96,
+    height_px: int = 32,
+    label_um: float | None = 110.0,
+    photo_window_override_px: int | None = None,
+) -> PairSolution:
+    """Run the whole per-plate pipeline on one photo and its scan.
+
+    This is the single sequence both ``align-plates`` and
+    :func:`Auto_OPDx.api.align_plate` run, so the two cannot drift apart.
+
+    ``photo_crop="sensor"`` cuts each photo crop square in camera pixels (pads
+    undistorted); ``"scan"`` cuts it square in the scan's micrometres. See the
+    ``photo_square_px`` note in :func:`build_cells` for why these differ.
+    """
+    if photo_crop not in ("sensor", "scan"):
+        raise ValueError(f"photo_crop must be 'sensor' or 'scan', got {photo_crop!r}")
+    hm = solve_plate(scan, rows, cols)
+    ph = solve_photo(photo, rows, cols)
+    cross = fit_cross_modal(hm, ph, cols)
+    window = (photo_window_px(ph.fit, photo_window_override_px)
+              if photo_crop == "sensor" else 0)
+    cells = build_cells(
+        hm, ph, cross, rows, cols,
+        label_um=label_um,
+        height_px=height_px,
+        rgb_px=photo_px,
+        photo_square_px=window or None,
+        centre=centre,
+    )
+    return PairSolution(hm, ph, cross, window, cells)
+
+
+def alignment_problem(sol: PairSolution) -> str | None:
+    """Why a solved pair is clearly not aligned, or None if it passes.
+
+    Two tests (limits above): the photo's pads must form a full grid, and the
+    photo and scan must agree to within about half a pad width (median over
+    the matched pads, so a few damaged pads do not fail a good chip).
+
+    Passing is necessary, not sufficient. Every chip has the same symmetric
+    grid, so a mirrored photo, a photo rotated 180 degrees, or a photo of a
+    *different* chip registers with an ordinary error and passes.
+    """
+    name = sol.hm.plate.name
+    rows, cols = sol.photo.fit.rows, sol.photo.fit.cols
+
+    photo_pitch = float(min(sol.photo.fit.pitch))
+    grid_err = sol.photo.fit.rmse / photo_pitch if photo_pitch > 0 else np.inf
+    if not grid_err <= MAX_PHOTO_GRID_ERROR:
+        return (
+            f"{name}: the pads in the photo do not form a full {rows} x {cols} "
+            f"grid (grid-fit error {grid_err:.0%} of the pad spacing; the "
+            f"dataset's chips are under 4%). Is the whole grid in view? Photos "
+            f"that show only part of the grid are not supported."
+        )
+
+    pitch = float(np.mean(sol.hm.fit.pitch))
+    median_um = float(np.median(sol.cross.residuals_um))
+    if not median_um <= MAX_PAIRING_ERROR * pitch:
+        return (
+            f"{name}: the photo and the scan do not line up (median pad-to-pad "
+            f"error {median_um:.0f} um, {median_um / pitch:.0%} of the pad "
+            f"spacing; the dataset's chips are typically ~7 um). Check that "
+            f"the photo shows this chip, shows the whole grid, and is not "
+            f"rotated. A scan in which a whole row of pads was not detected "
+            f"can also cause this."
+        )
+    return None
