@@ -157,6 +157,36 @@ With the final recipe, two-fold cross-validation over plates picks the standard
 half-height threshold (0.5) in both folds (`results/levels.csv`), so no
 threshold was tuned.
 
+### Ablation: each technique switched off in the final recipe
+
+The summary table adds the techniques in a fixed order, so each gain depends on
+what came before it. `src/ablation.py` instead removes one technique from the
+finished recipe, keeps all the others, and measures the drop on the same cells
+(`results/ablation.csv`):
+
+| removed from the final recipe | previous | new | change (new) |
+|---|---|---|---|
+| nothing (final recipe) | 0.728 | 0.767 | |
+| scan pad rebuilt from its traces | 0.704 | 0.747 | −0.021 |
+| broken photo rims joined | 0.710 | 0.750 | −0.017 |
+| outline clean-up | 0.718 | 0.756 | −0.012 |
+| finer grid | 0.726 | 0.766 | −0.001 |
+| threshold from the pad at the centre | 0.728 | 0.767 | −0.000 |
+| centre threshold + broken rims | 0.707 | 0.748 | −0.020 |
+| clean-up + broken rims | 0.700 | 0.737 | −0.030 |
+
+- Removing any technique except the centre threshold lowers the score, in the
+  same order for both methods.
+- The centre threshold is worth +0.003 only when broken rims are *not* joined
+  (−0.020 against −0.017). The two seem to fix the same cells, so once rims are
+  joined it adds nothing on average. It is kept: it costs nothing, and it guards
+  against debris lifting the threshold (10-06-2025_P4 r1c3 went 0.00 → 0.80
+  when it was added).
+- Clean-up and joining rims add up (0.012 + 0.017 ≈ 0.030), so they fix
+  different problems.
+- Every switch is independent in the code (`lib05.Config`): joining rims runs on
+  whatever outline the threshold gives it, with or without the centre threshold.
+
 ## 5. What was tried and not kept
 
 | idea | change, previous | change, new | why not kept |
@@ -321,9 +351,11 @@ src/run_study.py           the progression, the rejected ideas, levels, pairing 
 src/diagnostics.py         centre estimators, stage shifts, pinned pads, loss split     (~3 min)
 src/diagnose_worst.py      the "before" gallery
 src/push_higher.py         can it reach 0.8-0.9? what-if tests, calibration, finer-scan simulation (~3 min)
+src/ablation.py            each technique switched off in the final recipe        (~2 min)
 src/make_figures.py        everything in figures/
 results/progression.csv    the headline table
 results/rejected.csv       ideas tried and not kept
+results/ablation.csv       the ablation: final recipe with one technique (or a pair) removed
 results/moved_centres.csv  IoU vs real pairing error for recipes that move crop centres
 results/pairing_error.csv  the independent alignment check, both methods
 results/levels.csv         threshold sensitivity with two-fold cross-validation
@@ -344,6 +376,7 @@ per-cell IoU exactly (all 5,710 cell evaluations, maximum difference 0.0000).
 ```bash
 MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/diagnose_worst.py
 MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/run_study.py
+MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/ablation.py
 MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/diagnostics.py
 MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/push_higher.py
 MPLBACKEND=Agg uv run python studies/05-iou-closer-to-1/src/make_figures.py
